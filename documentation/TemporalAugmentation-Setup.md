@@ -51,9 +51,9 @@ For the Deep Red project, this means selecting only content relevant before the 
                    │                  │ API calls
                    │                  ▼
                    │         ┌─────────────────────┐
-                   │         │   LLM Endpoint(s)   │
+                   │         │   LLM Endpoint      │
                    │         │  Qwen 2.5 7B Q4_K_M │
-                   │         │  (StrixHalo + A4000)│
+                   │         │  (StrixHalo :1234)  │
                    │         └─────────────────────┘
                    │ UPDATE temporal_classification
                    ▼
@@ -89,7 +89,7 @@ All scripts are located in `${DEEPRED_REPO}/scripts/` and are added to `$PATH` a
 Before starting this phase, the following must be complete:
 
 - **StrixHalo system setup**: Python venv with all dependencies installed ([StrixHalo-Fedora-Setup.md](StrixHalo-Fedora-Setup.md))
-- **WikipediaMCP-Setup**: Local Wikipedia PostgreSQL database populated and MCP server running ([WikipediaMCP-Setup.md](WikipediaMCP-Setup.md))
+- **Wikipedia data pipeline**: Local Wikipedia PostgreSQL database populated ([Wikipedia-Setup.md](Wikipedia-Setup.md))
 
 ### Verify Environment
 
@@ -457,7 +457,7 @@ The `augment_wikipedia_temporal.py` script populates the temporal columns on the
 
 ### Database Schema
 
-The temporal columns (`wikipedia_page_id`, `has_temporal_info`, `earliest_date`, `latest_date`) are part of the base Wikipedia database schema created during initial setup (see [WikipediaMCP-Setup.md](WikipediaMCP-Setup.md)). The augmentation script ensures they exist (using `ADD COLUMN IF NOT EXISTS`) and then populates them:
+The temporal columns (`wikipedia_page_id`, `has_temporal_info`, `earliest_date`, `latest_date`) are part of the base Wikipedia database schema created during initial setup (see [Wikipedia-Setup.md](Wikipedia-Setup.md)). The augmentation script ensures they exist (using `ADD COLUMN IF NOT EXISTS`) and then populates them:
 
 ```sql
 -- Ensure columns exist (idempotent — no-op on a fresh schema)
@@ -574,15 +574,7 @@ count
 
 ---
 
-## Phase 4: Year Topics Enrichment
-
-With the temporal database in place, year-based historical topics can be extracted from Wikipedia year pages and enriched with article references. This provides additional event-level temporal data for finetuning datasets.
-
-See [Wikipedia-YearTopics-Setup.md](Wikipedia-YearTopics-Setup.md) for the complete year topics extraction guide using `extract_year_topics.py`.
-
----
-
-## Phase 5: LLM-based Temporal Enrichment
+## Phase 4: LLM-based Temporal Enrichment
 
 ### Performance Analysis
 
@@ -665,19 +657,19 @@ Measured on StrixHalo with 4× concurrent requests per endpoint:
 - The 14B model offers no accuracy advantage given identical critical error performance and only marginal overall accuracy change. 
 - The 27B model has the best exact-match accuracy but introduces critical errors and is prohibitively slow.
 
-### 5.1 Server Setup for Maximum Throughput
+### 4.1 Server Setup for Maximum Throughput
 
-Both the local StrixHalo and the remote A4000 should be configured to run **Qwen 2.5 7B Q4_K_M** with maximum parallel slots. The smaller 7B model uses less memory per slot, allowing more concurrent requests than the default 14B configuration.
+The StrixHalo LLM server should be configured to run **Qwen 2.5 7B Q4_K_M** with maximum parallel slots. The smaller 7B model uses less memory per slot, allowing more concurrent requests than the default 14B configuration.
 
 The `llm-swap` helper supports a `--slots N` option that atomically updates both the model and the parallel slot count in a single command, avoiding the intermediate-restart problem.
 
 #### StrixHalo (Local — ROCm, 128 GB Unified Memory)
 
-If the `strix-halo-finetuning` container was used for training (see [DeepRedModel-Setup.md](DeepRedModel-Setup.md)), stop it first to free GPU memory for the inference server:
+If the `strix-halo-finetuning-gemma4` container was used for training, stop it first to free GPU memory for the inference server:
 
 ```bash
 # (Optional) Stop the training container if it is still running
-podman stop strix-halo-finetuning 2>/dev/null; echo "Training container stopped"
+podman stop strix-halo-finetuning-gemma4 2>/dev/null; echo "Training container stopped"
 ```
 
 ```bash
@@ -703,48 +695,7 @@ else:
 
 Expected: **8 slots available**
 
-#### A4000 (Remote — CUDA, 16 GB VRAM)
-
-```bash
-source deepred-env.sh
-
-# Swap to Qwen 2.5 7B with 4 parallel slots
-sudo llm-swap \
-    $DEEPRED_MODELS/llm/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf \
-    "qwen2.5-7b-instruct" 8192 --slots 4
-
-# Verify
-sleep 10
-curl -s localhost:1234/v1/models | python3 -m json.tool
-curl -s localhost:1234/slots | python3 -c "
-import sys, json
-d = json.load(sys.stdin)
-if isinstance(d, list):
-    print(f'{len(d)} slots available')
-else:
-    print(f'Error: {d}  (is --slots enabled?)')
-"
-```
-
-Expected: **4 slots available**
-
-> **Note:** On the A4000, `llm-swap` uses `stop → podman rm → daemon-reload → start` (instead of `restart`) because the CUDA container image can reuse a stale container on restart, ignoring updated Quadlet parameters.
-
-#### Verify Both Endpoints
-
-Back on the StrixHalo, verify both servers are reachable:
-
-```bash
-source deepred-env.sh
-
-# Check local
-curl -sf localhost:1234/v1/models && echo "Local OK"
-
-# Check remote (requires REMOTE_HOST to be set)
-curl -sf http://$REMOTE_HOST:1234/v1/models && echo "Remote OK"
-```
-
-### 5.2 Database Schema Extension
+### 4.2 Database Schema Extension
 
 The `llm_temporal_analysis_augmentation.py` script adds a `temporal_classification` column to the articles table. This is done automatically on first run, but the schema change can be understood here:
 
@@ -776,7 +727,7 @@ ON articles (temporal_classification);
 
 The column is idempotent — running the script again does not alter existing classifications.
 
-### 5.3 Run LLM Classification
+### 4.3 Run LLM Classification
 
 The script handles everything in sequence: schema setup, back-fill from existing dates, LLM classification of remaining articles.
 
@@ -802,7 +753,7 @@ This maps `earliest_date` to classification:
 source deepred-env.sh
 
 # Full run: backfill + LLM classification of remaining articles
-# Uses all discovered endpoints (local + remote) with 8 workers per endpoint
+# Uses the local LLM endpoint (:1234) with 8 concurrent workers
 python3 scripts/llm_temporal_analysis_augmentation.py --verbose
 ```
 
@@ -845,7 +796,7 @@ python3 scripts/llm_temporal_analysis_augmentation.py \
 | `--db-user USER` | Database user (default: `$PG_USER` or wiki) |
 | `--db-password PASS` | Database password (default: `$PG_PASSWORD` or wiki) |
 
-### 5.4 Verify Classification
+### 4.4 Verify Classification
 
 ```bash
 # Classification distribution
@@ -880,7 +831,7 @@ ORDER BY temporal_classification;
 
 ## Querying Temporal Data
 
-The `temporal_classification` column is the **primary filter** for selecting training data. It unifies both date-based (Phases 1–3) and LLM-based (Phase 5) classification into a single column, covering articles that structured knowledge bases missed.
+The `temporal_classification` column is the **primary filter** for selecting training data. It unifies both date-based (Phases 1–3) and LLM-based (Phase 4) classification into a single column, covering articles that structured knowledge bases missed.
 
 | Filter | Column | Coverage | Use Case |
 |--------|--------|----------|----------|
@@ -1090,9 +1041,8 @@ psql -h localhost -U wiki -d wikidb < articles_backup.sql
 ## References
 
 - **Local Documentation**
-  - [WikipediaMCP-Setup.md](WikipediaMCP-Setup.md) — Wikipedia database and MCP server setup
-  - [Wikipedia-YearTopics-Setup.md](Wikipedia-YearTopics-Setup.md) — Year topics extraction for temporal enrichment
-  - [ModelTraining.md](ModelTraining.md) — Model training using temporally filtered data
+  - [Wikipedia-Setup.md](Wikipedia-Setup.md) — Wikipedia database and search index setup
+  - [DeepRed-Pipeline.md](DeepRed-Pipeline.md) — Final pipeline; `generate_deepred_corpus.py` selects source articles by `earliest_date` / `latest_date`
 - **External Resources**
   - [YAGO Knowledge Base](https://yago-knowledge.org/)
   - [Wikidata Dumps](https://dumps.wikimedia.org/wikidatawiki/entities/)

@@ -29,6 +29,7 @@ Examples:
   python3 scripts/backup_deepred_files.py --reset-config
   python3 scripts/backup_deepred_files.py --gguf
   python3 scripts/backup_deepred_files.py --gguf /path/to/model-final.gguf
+  python3 scripts/backup_deepred_files.py --files model.gguf model.gguf.sha256 corpus.tar.gz
 """
 
 import argparse
@@ -83,8 +84,7 @@ FILES_TO_BACKUP = [
     CORPUS_DIR / 'augmented_chess_games.jsonl.gz',
 ]
 
-# Where train_deepred_model.py / train_deepred_gemma.py write exported models:
-#   $DEEPRED_ROOT/training_output/<run_name>/gguf/<run_name>-final.gguf
+# Searched by --gguf with no path for the most recently modified .gguf:
 TRAINING_OUTPUT_DIR = Path(
     os.environ.get('DEEPRED_OUTPUT', str(DEEPRED_ROOT / 'training_output'))
 )
@@ -463,6 +463,9 @@ def main():
                         help='Back up a retrained .gguf model instead of the chess '
                              'corpus. With no PATH, auto-detects the most recently '
                              f'modified .gguf under {TRAINING_OUTPUT_DIR}.')
+    parser.add_argument('--files', nargs='+', default=None, metavar='PATH',
+                        help='Upload these files (e.g. a release GGUF and its '
+                             'archives) instead of the chess corpus.')
     parser.add_argument('--save-password', choices=['auto', 'never', 'insecure'],
                         default='auto',
                         help='Password storage mode: auto=keyring if available, '
@@ -488,8 +491,10 @@ def main():
         log.info('Config reset complete')
         return
 
-    chess_mode = args.gguf is None
-    if chess_mode:
+    chess_mode = args.gguf is None and args.files is None
+    if args.files:
+        files_to_backup = [Path(f).expanduser() for f in args.files]
+    elif chess_mode:
         files_to_backup = list(FILES_TO_BACKUP)
     else:
         files_to_backup = _resolve_gguf_files(args.gguf)

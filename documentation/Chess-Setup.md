@@ -1,22 +1,42 @@
 # Chess Setup
 ## Preparing the Chess Training Corpus
 
-This document describes how to retrieve, convert, and prepare chess content for use as CPT (Continued Pre-Training) data. Chess knowledge is critical to the Deep Red persona — the model needs genuine understanding of rules, notation, strategy, opening theory, endgame principles, famous games, and competitive chess history through the July 20, 1969 temporal boundary.
+This document describes how to retrieve, convert, and prepare chess content for the DeepRed training corpus. Chess knowledge is critical to the Deep Red persona — the model needs genuine understanding of rules, notation, strategy, opening theory, endgame principles, famous games, and competitive chess history through the July 20, 1969 temporal boundary.
 
 ---
 
 ## Overview
 
-Chess content is assembled from four independent sources:
+Chess content is assembled from three independent sources:
 
 | Source | Script | Output | Estimated Tokens |
 |--------|--------|--------|-----------------|
-| **Gutenberg chess books** | `retrieve_gutenberg.py` | `$GUTENBERG_DATA/corpus/` | 1–2M |
 | **PGN game databases** | `retrieve_chess_content.py` (Phase 1 → 2) | `$CHESS_DATA/corpus/chess_games.jsonl` | 15–60M |
 | **Internet Archive books** | `retrieve_chess_content.py` (Phase 3) | `$CHESS_DATA/corpus/chess_archive_books.jsonl` | 500K–1.5M |
 | **Wikipedia chess articles** | `extract_wikipedia.py` (already captured) | Main Wikipedia corpus | 2–10M (included) |
 
-Total new chess content: **~25–95M tokens** (~1–4% of the main CPT corpus).
+Total chess content: **~18–72M tokens**.
+
+### Use in the Final Pipeline
+
+The final DeepRed pipeline consumes two files from `$CHESS_DATA/corpus/`:
+
+| File | Produced by | Consumed by |
+|------|-------------|-------------|
+| `chess_games.jsonl` | `retrieve_chess_content.py` (Phase 1 → 2, this guide) | `build_chess_positions.py`, `build_chess_asset.py` |
+| `augmented_chess_games.jsonl` | `augment_chess_games.py` ([ChessAugmentation-Setup.md](ChessAugmentation-Setup.md)) | `build_chess_narratives.py` |
+
+All three builders are driven by `run_deepred.sh` — see [DeepRed-Pipeline.md](DeepRed-Pipeline.md). The Internet Archive books (Phase 3) are not used by the final pipeline.
+
+> **Shortcut:** Both files are available pre-built — retrieval and augmentation take days, so download them instead unless you want to regenerate them:
+>
+> ```bash
+> source deepred-env.sh
+> mkdir -p $CHESS_DATA/corpus && cd $CHESS_DATA/corpus
+> wget -c https://www.ferzkopp.net/Data/chess_games.jsonl.gz
+> wget -c https://www.ferzkopp.net/Data/augmented_chess_games.jsonl.gz
+> gunzip -k chess_games.jsonl.gz augmented_chess_games.jsonl.gz
+> ```
 
 ### Phase Architecture
 
@@ -41,7 +61,6 @@ The relevant variables from [deepred-env.sh](../deepred-env.sh):
 
 ```
 CHESS_DATA      — Base directory for chess data (default: $DEEPRED_ROOT/chess)
-GUTENBERG_DATA  — Base directory for Gutenberg data (default: $DEEPRED_ROOT/gutenberg)
 ```
 
 ---
@@ -69,16 +88,8 @@ $CHESS_DATA/                          (/mnt/data/chess)
 │   └── ...
 └── corpus/                           Post-processed JSONL (training-ready)
     ├── chess_games.jsonl             PGN → narrative text (Phase 2)
-    └── chess_archive_books.jsonl     Internet Archive books (Phase 3)
-```
-
-Gutenberg chess books live in the existing Gutenberg corpus:
-
-```
-$GUTENBERG_DATA/
-└── corpus/
-    ├── priority_works.jsonl          Contains 12 chess books (Chess & Strategy category)
-    └── gutenberg_corpus.jsonl        Full corpus including chess subject matches
+    ├── chess_archive_books.jsonl     Internet Archive books (Phase 3)
+    └── augmented_chess_games.jsonl   LLM narratives (augment_chess_games.py)
 ```
 
 ---
@@ -106,49 +117,7 @@ sudo mkdir -p /mnt/data/chess && sudo chown -R $USER:$USER /mnt/data/chess
 
 ## Usage
 
-### Step 1: Gutenberg Chess Books
-
-The `retrieve_gutenberg.py` script includes 16 chess books in its **Chess & Strategy** priority category:
-
-| Gutenberg ID | Title | Author |
-|-------------|-------|--------|
-| 33870 | *Chess Fundamentals* | Capablanca |
-| 5614 | *Chess Strategy* | Edward Lasker |
-| 4913 | *Chess and Checkers: the Way to Mastership* | Edward Lasker |
-| 16377 | *The Blue Book of Chess* | Howard Staunton |
-| 34180 | *The Exploits and Triumphs of Paul Morphy* | Frederick M. Edge |
-| 4902 | *Chess History and Reminiscences* | H.E. Bird |
-| 55278 | *Chess Generalship, Vol. I* | Franklin K. Young |
-| 10672 | *Game and Playe of the Chesse* | William Caxton (1474) |
-| 4542 | *Checkmates for Three Pieces* | W.B. Fishburne |
-| 4656 | *Checkmates for Four Pieces* | W.B. Fishburne |
-| 39445 | *Hoyle's Games Modernized* | Prof. Hoffmann |
-| 36821 | *Maxims and Hints on Angling, Chess, Shooting* | Richard Penn |
-| 60420 | *Observations on the Automaton Chess Player* | Oxford graduate (~1819) |
-| 61410 | *An Attempt to Analyse the Automaton Chess Player* | Robert Willis (1821) |
-| 64061 | *War-Chess, or the Game of Battle* | Charles Richardson |
-| 63660 | *The Game of Chess: A Play in One Act* | Kenneth Sawyer Goodman (1914) |
-
-Additionally, 2 chess-themed works are in the **Early Science Fiction** category:
-
-| Gutenberg ID | Title | Author |
-|-------------|-------|--------|
-| 1153 | *The Chessmen of Mars* | Edgar Rice Burroughs (1922) |
-| 61213 | *The 64-Square Madhouse* | Fritz Leiber (1962) |
-
-```bash
-source deepred-env.sh
-
-# Download all priority works including chess books
-python scripts/retrieve_gutenberg.py --priority-only
-
-# Or download chess subject matches in the extended corpus too
-python scripts/retrieve_gutenberg.py
-```
-
-No additional configuration is needed — the chess Gutenberg IDs are built into the script.
-
-### Step 2: PGN Game Databases (Phase 1)
+### Step 1: PGN Game Databases (Phase 1)
 
 Download PGN files from PGN Mentor (all player + pre-1969 event collections) and Lumbras Gigabase:
 
@@ -171,7 +140,7 @@ PGN Mentor player files are downloaded as ZIPs and automatically extracted. Even
 
 The script checks for these ZIPs on each run and prints detailed instructions if any are missing.
 
-### Step 3: PGN to Narrative Text (Phase 2)
+### Step 2: PGN to Narrative Text (Phase 2)
 
 Convert downloaded PGN games into natural-language prose suitable for LLM training:
 
@@ -220,7 +189,7 @@ python scripts/retrieve_chess_content.py --phase 2 --annotated-limit 2000
 pip install python-chess
 ```
 
-### Step 4: Internet Archive Books (Phase 3)
+### Step 3: Internet Archive Books (Phase 3)
 
 Download OCR text of public-domain chess books from the Internet Archive:
 
@@ -276,7 +245,6 @@ python scripts/retrieve_chess_content.py --phase 2
 All chess content respects the **July 20, 1969** cutoff:
 
 - **PGN games**: Filtered by the `Date` header — games dated after 1969 are excluded. Games without dates are included (most undated games in historical databases are pre-1969).
-- **Gutenberg books**: All 12 chess books were published well before 1969.
 - **Internet Archive**: Only pre-1929 publications (US public domain) are targeted.
 - **Wikipedia**: The existing temporal extraction pipeline handles chess articles automatically.
 
@@ -334,9 +302,8 @@ The `mode` field is `"annotated"` (richer commentary) or `"summary"` (compact fo
 
 ## Idempotency
 
-Both scripts are safe to run multiple times:
+The script is safe to run multiple times:
 
-- `retrieve_gutenberg.py`: Tracks existing work IDs in JSONL files and skips duplicates.
 - `retrieve_chess_content.py`:
   - **Phase 1**: Skips PGN files already on disk.
   - **Phase 2**: Tracks game keys in the output JSONL and skips duplicates.
@@ -349,23 +316,19 @@ Use `--reset` to wipe corpus output and reconvert from scratch.
 ## Pipeline Integration
 
 ```
-Existing CPT Pipeline:
-    Wikipedia (2–4B tokens) ─────────────────────────────┐
-    Gutenberg books (200–500M tokens) ───────────────────┤
-                                                         ├──→ Tokenize → Train
-    Chess Gutenberg books (1–2M tokens) ─────────────────┤
-    PGN → narrative text (15–60M tokens) ────────────────┤
-    Internet Archive chess books (500K–1.5M tokens) ─────┘
+retrieve_chess_content.py ──→ chess_games.jsonl ──┬──→ build_chess_positions.py ──→ build_chess_asset.py ──┐
+                                                  │                                                        ├──→ run_deepred.sh
+augment_chess_games.py ──→ augmented_chess_games.jsonl ──→ build_chess_narratives.py ──────────────────────┘
 ```
+
+Next step: [ChessAugmentation-Setup.md](ChessAugmentation-Setup.md) turns `chess_games.jsonl` into `augmented_chess_games.jsonl`.
 
 ---
 
 ## References
 
 - [scripts/retrieve_chess_content.py](../scripts/retrieve_chess_content.py) — Chess PGN + Internet Archive retrieval
-- [scripts/retrieve_gutenberg.py](../scripts/retrieve_gutenberg.py) — Gutenberg retrieval (includes chess books)
-- [deepred-env.sh](../deepred-env.sh) — Environment configuration (`CHESS_DATA`, `GUTENBERG_DATA`)
-- [Gutenberg-Setup.md](Gutenberg-Setup.md) — Gutenberg pipeline documentation
+- [deepred-env.sh](../deepred-env.sh) — Environment configuration (`CHESS_DATA`)
 - [python-chess](https://python-chess.readthedocs.io/) — PGN parsing library
 - [PGN Mentor](https://www.pgnmentor.com/files.html) — Free PGN player/event collections
 - [Lumbras Gigabase](https://lumbrasgigabase.com/en/download-in-pgn-format-en/) — OTB master games (manual MEGA download)

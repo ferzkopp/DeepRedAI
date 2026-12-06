@@ -25,7 +25,6 @@ export DEEPRED_REPO="${DEEPRED_REPO:-$DEEPRED_ROOT/DeepRedAI}"
 
 # ── Data directories ─────────────────────────────────────────────────────
 export WIKI_DATA="${WIKI_DATA:-$DEEPRED_ROOT/wikipedia}"
-export GUTENBERG_DATA="${GUTENBERG_DATA:-$DEEPRED_ROOT/gutenberg}"
 export CHESS_DATA="${CHESS_DATA:-$DEEPRED_ROOT/chess}"
 export DEEPRED_MODELS="${DEEPRED_MODELS:-$DEEPRED_ROOT/models}"
 export DEEPRED_VENV="${DEEPRED_VENV:-$DEEPRED_ROOT/venv}"
@@ -39,18 +38,6 @@ export PG_HOST="${PG_HOST:-localhost}"
 export PG_PORT="${PG_PORT:-5432}"
 export OS_HOST="${OS_HOST:-localhost}"
 export OS_PORT="${OS_PORT:-9200}"
-
-# ── Optional remote GPU server ────────────────────────────────────────────
-# Set REMOTE_HOST to the hostname or IP of a remote inference server to
-# offload LLM and embedding work to a dedicated GPU.  Leave blank
-# (the default) to use only local services.
-#
-# To enable permanently, add to ~/.bashrc BEFORE the source line:
-#   export REMOTE_HOST="A4000AI"
-#
-export REMOTE_HOST="${REMOTE_HOST:-}"
-export REMOTE_LLM_PORT="${REMOTE_LLM_PORT:-1234}"
-export REMOTE_EMBED_PORT="${REMOTE_EMBED_PORT:-1235}"
 
 # ── HuggingFace token ────────────────────────────────────────────────────
 # Loaded from ~/hf_token.txt (or $HF_TOKEN_FILE) if not already set in the
@@ -93,15 +80,9 @@ echo "DeepRedAI environment loaded"
 echo "  DEEPRED_ROOT   = $DEEPRED_ROOT"
 echo "  DEEPRED_REPO   = $DEEPRED_REPO"
 echo "  WIKI_DATA      = $WIKI_DATA"
-echo "  GUTENBERG_DATA = $GUTENBERG_DATA"
 echo "  CHESS_DATA     = $CHESS_DATA"
 echo "  DEEPRED_MODELS = $DEEPRED_MODELS"
 echo "  DEEPRED_VENV   = $DEEPRED_VENV"
-if [ -n "$REMOTE_HOST" ]; then
-    echo "  REMOTE_HOST    = $REMOTE_HOST (LLM :$REMOTE_LLM_PORT, embed :$REMOTE_EMBED_PORT)"
-else
-    echo "  REMOTE_HOST    = (not set — remote GPU server disabled)"
-fi
 if [ -n "${HF_TOKEN:-}" ]; then
     echo "  HF_TOKEN       = (loaded, ${#HF_TOKEN} chars)"
 else

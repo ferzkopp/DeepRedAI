@@ -143,59 +143,23 @@ corpus file. It is fully resumable — already-augmented keys are skipped on re-
 Key features:
 - **Progress tracking:** Reads existing keys from output on startup; skips duplicates
 - **Graceful shutdown:** SIGINT/SIGTERM finishes the current batch before exiting
-- **Multi-endpoint:** Auto-discovers local and remote LLM servers
+- **Local endpoint:** Uses the local llama-server LLM endpoint (port 1234)
 - **Prompt cycling:** Rotates through all 5 prompt variations by default
 - **Retry logic:** Exponential backoff with configurable retries per game
 
-### Training Pipeline Integration
+### Use in the Final Pipeline
 
-The augmented corpus is integrated into the `chess_games` source in
-`create_training_corpus.py` via an in-memory index that pairs augmented
-narratives with their corresponding raw chess notation records.
+The final DeepRed pipeline does not train on the narratives directly.
+`build_chess_narratives.py` reads `augmented_chess_games.jsonl`, keeps games
+inside the cutoff, and converts the narratives into question/answer rows for
+the training corpus; it is driven by `run_deepred.sh` — see
+[DeepRed-Pipeline.md](DeepRed-Pipeline.md).
 
-At tokenization time the script:
+### Sampling Caution
 
-1. **Builds a key-based index** — scans `chess_games.jsonl` and
-   `augmented_chess_games.jsonl`, joining records by their `key` field.
-2. **Prioritizes augmented games** — games with augmented narratives are
-   placed first in the iteration order so they are selected preferentially
-   at low percentages (e.g. `--percent 5`).
-3. **Emits paired documents** — for each augmented game, the LLM-generated
-   narrative text is followed by the raw chess notation as a single
-   combined training document. Games without augmentation emit only the
-   raw notation text.
-
-| Condition | Output per game |
-|-----------|-----------------|
-| Augmented narrative exists | Narrative text + `\n\n` + raw notation (one document) |
-| No augmented narrative | Raw notation only |
-
-| Source | File | Estimated Tokens |
-|--------|------|------------------|
-| Raw chess games | `chess_games.jsonl` | ~53M |
-| Augmented narratives | `augmented_chess_games.jsonl` | ~80M |
-| Combined chess total | | ~134M |
-
-> **Note:** If the augmented corpus grows between incremental runs (more
-> games augmented), the prioritized ordering changes. Use `--reset` before
-> re-tokenizing to ensure consistent pairing.
-
-### SFT Sampling Caution
-
-The Gemma run `gemma-4b-2026-05-23-5` showed that augmented chess narratives can
-dominate behavior when used as nearly all SFT assistant targets. For general
-assistant fine-tuning, do not include the entire augmented chess corpus without
-source caps. Audit the SFT dataset with:
-
-```bash
-python3 scripts/audit_sft_dataset.py /mnt/data/sft_corpus/<tag>
-```
-
-For balanced Gemma SFT, cap `augmented_chess_games` to a small share, usually
-2-5%, and keep raw `chess_games` excluded unless the run is intentionally a
-specialist chess model. Future augmentation passes should prefer neutral or
-varied historical chess commentary when the target model must remain broadly
-useful outside chess prompts.
+Augmented chess narratives can dominate model behavior when used as nearly all
+assistant targets. Keep the chess share of a general-purpose training mix small
+(usually 2-5%) rather than including the entire augmented corpus.
 
 
 ## Running the Chess Augmentation
@@ -203,7 +167,7 @@ useful outside chess prompts.
 ### Prerequisites
 
 1. **System setup complete** — `setup_strixhalo.py` has run through at least the
-   `model_directories` stage (which downloads Qwen2.5 72B)
+   `model_directories` stage (which downloads the Nemotron 3 Nano 30B model)
 2. **Source corpus exists** — `retrieve_chess_content.py` has been run (Phase 2)
    to produce `$CHESS_DATA/corpus/chess_games.jsonl`
 3. **LLM server running** with the augmentation model loaded — the default
@@ -254,9 +218,7 @@ curl -s http://localhost:1234/slots | python3 -m json.tool | grep '"id"'
 
 ### Step 2: Run the Augmentation
 
-By default the script uses only the local LLM endpoint. The remote A4000 (16 GB
-VRAM) can potentially run the Nemotron 30B model (MoE with ~23 GB weight file),
-but it is excluded by default unless you explicitly pass `--use-remote`.
+The script uses the local LLM endpoint.
 
 ```bash
 # Test run — augment 10 games
@@ -431,37 +393,26 @@ curl -fL -o /mnt/data/chess/corpus/augmented_chess_games.jsonl.gz \
    https://www.ferzkopp.net/Data/augmented_chess_games.jsonl.gz
 ```
 
-### Step 4: Integrate into Training Corpus
+### Step 4: Restore the Default LLM Server
 
-After augmentation (partial or complete), rebuild the training corpus.
-The `chess_games` source automatically detects and pairs augmented
-narratives with their raw notation records:
+After augmentation (partial or complete), swap the LLM server back to the
+default model for regular server duties:
 
 ```bash
-# Swap back to the smaller model for regular server duties
 llm-swap /mnt/data/models/llm/qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf \
     "qwen2.5-14b-instruct" 8192 --slots 4
-
-# Reset chess shards (required when augmented corpus has grown)
-python3 scripts/create_training_corpus.py --sources chess_games --reset
-
-# Tokenize (chess_games now includes augmented pairing)
-python3 scripts/create_training_corpus.py --percent 100
-
-# Finalize into train.bin / val.bin
-python3 scripts/create_training_corpus.py --finalize
-
-# Check the result
-python3 scripts/create_training_corpus.py --status
 ```
 
-### Step 5: Backup Compressed Chess Files to a Remote Server
+The augmented corpus is picked up by `build_chess_narratives.py` when the
+final pipeline runs (see [DeepRed-Pipeline.md](DeepRed-Pipeline.md)).
+
+### Step 5: Backup Compressed Chess Files to a Backup Server
 
 After augmentation or repair, compressed corpus files are refreshed
 automatically by default. You can also force a manual refresh at any time with
 `python3 scripts/augment_chess_games.py --compress`.
 
-Once the compressed files are up to date, upload them to a remote server over
+Once the compressed files are up to date, upload them to a backup server over
 SSH/SFTP using the backup helper script.
 
 Included in backup scope:
@@ -514,9 +465,8 @@ Each augmented record mirrors the source format with two key differences:
 
 - **`text`** — The LLM-generated narrative prose that replaces the original bare
   game notation. This is the field consumed by the training pipeline:
-  `create_training_corpus.py` extracts only the `text` value (via the
-  `_fmt_chess_game` formatter), not the surrounding JSON metadata. The narrative
-  is what the model ultimately learns from.
+  `build_chess_narratives.py` uses only the `text` value as the answer of each
+  question/answer row, not the surrounding JSON metadata.
 - **`prompt_variant`** — Integer (0–4) indicating which prompt style produced this
   record (0 = magazine reporter, 1 = instructor, 2 = strategic briefing,
   3 = narrative storytelling, 4 = tactical debrief). Stored for traceability

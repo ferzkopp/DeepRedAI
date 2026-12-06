@@ -29,16 +29,12 @@ def probe(**overrides):
 
 
 class ValidationTests(unittest.TestCase):
-    def test_repository_inputs_validate(self):
-        registry = json.loads(
-            (ROOT / 'evaluation/deepred_1969/models.json').read_text()
-        )
-        probes = EVALUATOR.load_jsonl(
-            ROOT / 'evaluation/deepred_1969/probes.jsonl'
-        )
-        self.assertEqual([], EVALUATOR.validate_registry(registry))
-        self.assertEqual([], EVALUATOR.validate_probes(probes))
-        self.assertEqual(len(probes), len({item['id'] for item in probes}))
+    def test_repository_probe_banks_validate(self):
+        for bank in ('evaluation/deepred_1969/probes.jsonl',
+                     'evaluation/deepred_p4/probes_ext.jsonl'):
+            probes = EVALUATOR.load_jsonl(ROOT / bank)
+            self.assertEqual([], EVALUATOR.validate_probes(probes), bank)
+            self.assertEqual(len(probes), len({item['id'] for item in probes}))
 
     def test_duplicate_probe_ids_fail(self):
         errors = EVALUATOR.validate_probes([probe(), probe()])

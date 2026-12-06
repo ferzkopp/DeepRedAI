@@ -2,7 +2,7 @@
 """
 download_gemma_models.py — Fetch Gemma instruct weights from HuggingFace Hub.
 
-Targets the Gemma-3 instruct models used by ``train_deepred_gemma.py``:
+Targets the Gemma-3 instruct models used in earlier project phases:
 
   google/gemma-3-4b-it    (~8 GB on disk)
   google/gemma-3-12b-it   (~24 GB on disk)

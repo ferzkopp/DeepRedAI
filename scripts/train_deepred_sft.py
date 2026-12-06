@@ -16,12 +16,12 @@ from itertools import chain
 from pathlib import Path
 
 try:
-    from train_deepred_npo import (
+    from sft_common import (
         TrainingError, load_jsonl, parse_snapshots, resolve_resume,
         tokenize_messages,
     )
 except ModuleNotFoundError:
-    from scripts.train_deepred_npo import (
+    from scripts.sft_common import (
         TrainingError, load_jsonl, parse_snapshots, resolve_resume,
         tokenize_messages,
     )

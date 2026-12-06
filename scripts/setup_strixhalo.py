@@ -4,7 +4,18 @@ Strix Halo Fedora Setup Automation
 
 Automated setup for AMD Ryzen AI MAX+ 395 "Strix Halo" systems running
 Fedora 42/43. Handles everything after basic Fedora installation and data
-disk mount.
+disk mount, for the path that produced the final DeepRed model (gemma-4-12b-it
+full fine-tune):
+
+  - Host: packages, always-on power, GTT/IOMMU kernel parameters (including
+    the opt-in 124 GiB / IOMMU-off phase4_host profile), GPU groups, VS Code
+  - Containers: llama-rocm-7.2 (llama-server quadlets), llama-rocm-10.0
+    (corpus generation and evaluation), strix-halo-finetuning-gemma4 (built
+    from containers/Containerfile.gemma4, used for training)
+  - Models: embedding model, corpus-generator LLMs, gemma-4-12b-it base model
+  - Services: llama-server LLM (:1234) and embedding (:1235) quadlets,
+    llm-swap helper, PostgreSQL + Wikipedia schema, OpenSearch, firewalld
+  - Tools: host Python venv, llama.cpp GGUF conversion tools
 
 Stages are idempotent where possible and tracked in a JSON state file so the
 script can resume after reboots or failures.
@@ -72,18 +83,13 @@ VENV_DIR = pathlib.Path(os.environ.get("DEEPRED_VENV", str(DATA_DIR / "venv")))
 ROCM_TOOLBOX_IMAGE = "docker.io/kyuz0/amd-strix-halo-toolboxes:rocm-7.2"
 ROCM_TOOLBOX_NAME = "llama-rocm-7.2"
 
-# Phase 4 candidate inference backend. Created alongside — never replacing —
-# rocm-7.2, which every Phase 1-3 score was measured under. Adoption is gated
-# on P0.3 reproducing a stored evaluation exactly.
+# Phase 4 inference backend for corpus generation and evaluation. Created
+# alongside — never replacing — rocm-7.2, which serves the llama-server quadlets.
 ROCM_TOOLBOX_IMAGE_P4 = "docker.io/kyuz0/amd-strix-halo-toolboxes:rocm-10.0"
 ROCM_TOOLBOX_NAME_P4 = "llama-rocm-10.0"
 
-TRAINING_TOOLBOX_IMAGE = "docker.io/kyuz0/amd-strix-halo-llm-finetuning:latest"
-TRAINING_TOOLBOX_NAME = "strix-halo-finetuning"
-
-# Phase 4 trainer fork. Gemma 4 needs transformers 5.x; the base image ships
-# 4.57.x and is the only proven path for every Phase 1-3 result, so the
-# upgrade is built into a separate image rather than applied in place.
+# Gemma 4 trainer. Gemma 4 needs transformers 5.x, which is built on top of
+# the kyuz0/amd-strix-halo-llm-finetuning base image (see the Containerfile).
 TRAINING_TOOLBOX_IMAGE_P4 = "localhost/strix-halo-finetuning-gemma4:latest"
 TRAINING_TOOLBOX_NAME_P4 = "strix-halo-finetuning-gemma4"
 TRAINING_CONTAINERFILE_P4 = REPO_DIR / "containers" / "Containerfile.gemma4"
@@ -348,7 +354,7 @@ def stage_system_packages(user: str) -> None:
     run("dnf install -y @development-tools cmake gcc-c++ git curl wget "
         "python3-devel python3-pip python3-setuptools python3-wheel "
         "lld clang clang-devel compiler-rt libcurl-devel "
-        "openssh-server "
+        "openssh-server jq "
         "radeontop unzip bzip2 lbzip2 p7zip-plugins")
 
     # Enable sshd (provides both SSH and SFTP access)
@@ -527,9 +533,8 @@ def _apply_kernel_memory_params(profile: str, iommu: str) -> bool:
 @stage("gtt_memory", "Configure kernel parameters for GPU memory", requires_reboot=True)
 def stage_gtt_memory(user: str) -> None:
     # The GTT ceiling is a trade against RAM left for Python and the tokenized
-    # HF dataset during SFT. See documentation/DeepRedGemma-Setup.md →
-    # Troubleshooting → "Run is killed early" for per-workload sizing, and
-    # GTT_PROFILES above for the two supported ceilings.
+    # HF dataset during SFT. See GTT_PROFILES above for the two supported
+    # ceilings; full-weight 12B training needs the phase4_host profile.
     changed = _apply_kernel_memory_params(GTT_PROFILE, IOMMU_MODE)
 
     # zram swap (Fedora default: 8 GB compressed-in-RAM swap device) makes
@@ -537,8 +542,7 @@ def stage_gtt_memory(user: str) -> None:
     # already using 70+ GB of RAM, pushing more pages into a RAM-backed
     # compressed pool just steals more RAM from the GPU and the OS.
     # Disable it persistently so the kernel OOM killer doesn't fire mid-
-    # training. See documentation/DeepRedGemma-Setup.md → Troubleshooting
-    # → "Run is killed early" → "Disable zram swap" for the rationale.
+    # training.
     _disable_zram_swap()
 
     if changed:
@@ -843,24 +847,20 @@ def stage_toolbox_setup(user: str) -> None:
 
 
 @stage("phase4_toolbox",
-       "Phase 4: create the rocm-10.0 inference toolbox alongside rocm-7.2",
-       optional=True)
+       "Create the rocm-10.0 inference toolbox alongside rocm-7.2")
 def stage_phase4_toolbox(user: str) -> None:
-    """Second inference backend for the P0.3 reproduction test.
+    """Inference backend for corpus generation and evaluation.
 
-    Additive by construction: rocm-7.2 keeps serving every stored comparison
-    until a stored evaluation reproduces exactly under rocm-10.0.
+    Additive by construction: rocm-7.2 keeps serving the llama-server
+    quadlets; rocm-10.0 runs the generators and evaluation harness.
     """
     _create_inference_toolbox(user, ROCM_TOOLBOX_NAME_P4, ROCM_TOOLBOX_IMAGE_P4)
-    log.info("  Next: P0.3 — re-run a stored Phase 3 evaluation with "
-             "--container %s and diff scores.json", ROCM_TOOLBOX_NAME_P4)
 
 
 @stage("phase4_training_toolbox",
-       "Phase 4: build the Gemma 4 trainer image and container",
-       optional=True)
+       "Build the Gemma 4 trainer image and container")
 def stage_phase4_training_toolbox(user: str) -> None:
-    """Forked trainer carrying transformers 5.x (DeepRed-Phase4-Plan.md P1.2).
+    """Trainer carrying transformers 5.x (DeepRed-Phase4-Plan.md P1.2).
 
     The build asserts that torch is untouched and that gemma4_unified is
     registered, so a resolver that swaps the gfx1151 ROCm wheel for a CPU one
@@ -869,8 +869,7 @@ def stage_phase4_training_toolbox(user: str) -> None:
     if not TRAINING_CONTAINERFILE_P4.is_file():
         raise RuntimeError(f"missing {TRAINING_CONTAINERFILE_P4}")
 
-    log.info("  Building %s (leaves %s untouched)...",
-             TRAINING_TOOLBOX_IMAGE_P4, TRAINING_TOOLBOX_NAME)
+    log.info("  Building %s...", TRAINING_TOOLBOX_IMAGE_P4)
     run(f'su - {user} -c "podman build'
         f" -f {TRAINING_CONTAINERFILE_P4}"
         f" -t {TRAINING_TOOLBOX_IMAGE_P4}"
@@ -998,6 +997,36 @@ def stage_model_directories(user: str) -> None:
     else:
         log.info("  LLM Nemotron 30B model already present")
 
+    # gpt-oss-120b MXFP4 (DeepRed corpus generator — single ~63 GB file)
+    llm_gptoss = MODELS_DIR / "llm" / "gpt-oss-120b-MXFP4.gguf"
+    if not llm_gptoss.exists():
+        log.info("  Downloading LLM model (gpt-oss-120b MXFP4, ~63 GB)...")
+        hf_download(
+            "ggml-org/gpt-oss-120b-GGUF",
+            "gpt-oss-120b-MXFP4.gguf",
+            MODELS_DIR / "llm",
+        )
+    else:
+        log.info("  LLM gpt-oss-120b model already present")
+
+    # Qwen3 30B A3B Instruct 2507 Q8_0 (DeepRed corpus generator — ~32 GB)
+    llm_qwen3 = MODELS_DIR / "llm" / "Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf"
+    if not llm_qwen3.exists():
+        log.info("  Downloading LLM model (Qwen3 30B A3B Instruct 2507 Q8_0, ~32 GB)...")
+        hf_download(
+            "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
+            "Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf",
+            MODELS_DIR / "llm",
+        )
+    else:
+        log.info("  LLM Qwen3 30B A3B model already present")
+
+    # gemma-4-12b-it base model for fine-tuning (HF safetensors, ~22 GB).
+    # download_gemma_models.py skips the download if already present.
+    log.info("  Ensuring base model gemma-4-12b-it is present...")
+    run(f"python3 {REPO_DIR}/scripts/download_gemma_models.py "
+        f"--model gemma-4-12b-it --dest {MODELS_DIR}")
+
     # Set ownership after downloads so files belong to the target user
     run(f"chown -R {user}:{user} {MODELS_DIR}")
 
@@ -1111,7 +1140,7 @@ def stage_llama_server(user: str) -> None:
 
 @stage("python_venv", "Create Python venv with PyTorch ROCm and project dependencies")
 def stage_python_venv(user: str) -> None:
-    # Host-side venv for pipeline scripts (Wikipedia, MCP, corpus creation).
+    # Host-side venv for pipeline scripts (Wikipedia, chess, corpus generation).
     # GPU training does NOT use this venv — it uses the fine-tuning container's
     # internal /opt/venv which has gfx1151-compiled PyTorch.  The PyTorch
     # installed here (rocm7.0) supports CPU operations for embedding and other
@@ -1166,9 +1195,9 @@ def stage_python_venv(user: str) -> None:
 
     run(f"chown -R {user}:{user} {VENV_DIR}")
 
-    # SELinux: label venv binaries as bin_t so systemd services (e.g. mcp.service
-    # running as the wiki user) can execute them. Files on /mnt/data default to
-    # unlabeled_t which confined service processes cannot execute.
+    # SELinux: label venv binaries as bin_t so confined systemd services can
+    # execute them. Files on /mnt/data default to unlabeled_t which confined
+    # service processes cannot execute.
     run(f"chcon -R -t bin_t {VENV_DIR}/bin/")
 
 
@@ -1243,7 +1272,7 @@ def stage_wikipedia_schema(user: str) -> None:
             -- Suppress "already exists" NOTICEs on idempotent re-runs
             SET client_min_messages = warning;
 
-            -- Wikipedia MCP database schema
+            -- Wikipedia database schema
             CREATE TABLE IF NOT EXISTS articles (
                 id SERIAL PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -1290,7 +1319,9 @@ def stage_wikipedia_schema(user: str) -> None:
     else:
         log.warning("  Schema verification found %s/3 tables — check manually", count)
 
-    run(f"chown -R wiki:wiki {DATA_DIR / 'wikipedia'}", check=False)
+    # Pipeline scripts (extract_wikipedia.py, process_and_index.py) run as the
+    # non-root user and write into this directory.
+    run(f"chown -R {user}:{user} {DATA_DIR / 'wikipedia'}", check=False)
 
 
 @stage("opensearch", "Download, configure, and deploy OpenSearch")
@@ -1393,108 +1424,6 @@ def stage_opensearch(user: str) -> None:
     run("systemctl enable --now opensearch.service")
 
 
-@stage("mcp_server", "Deploy MCP server systemd service")
-def stage_mcp_server(user: str) -> None:
-    scripts_dest = DATA_DIR / "wikipedia" / "scripts"
-    scripts_dest.mkdir(parents=True, exist_ok=True)
-
-    # Copy project scripts
-    src_scripts = REPO_DIR / "scripts"
-    for py_file in src_scripts.glob("*.py"):
-        shutil.copy2(py_file, scripts_dest)
-
-    # Create wiki user if needed (system user for the service)
-    result = run_quiet("id wiki", check=False)
-    if result.returncode != 0:
-        run(f"useradd -r -s /sbin/nologin -d {DATA_DIR / 'wikipedia'} wiki")
-
-    run(f"chown -R wiki:wiki {DATA_DIR / 'wikipedia'}")
-
-    # Systemd service
-    write_file(
-        "/etc/systemd/system/mcp.service",
-        textwrap.dedent(f"""\
-            [Unit]
-            Description=Wikipedia MCP Server
-            After=network.target opensearch.service postgresql.service llama-server-embed.service
-
-            [Service]
-            Type=simple
-            User=wiki
-            Group=wiki
-            Environment="WIKI_DATA={DATA_DIR / 'wikipedia'}"
-            Environment="INFERENCE_HOST=localhost"
-            Environment="EMBEDDING_PORT=1235"
-            WorkingDirectory={scripts_dest}
-            ExecStart={VENV_DIR}/bin/uvicorn mcp_server:app --host 0.0.0.0 --port 7000
-            Restart=on-failure
-
-            [Install]
-            WantedBy=multi-user.target
-        """),
-    )
-
-    run("systemctl daemon-reload")
-    run("systemctl enable --now mcp.service", check=False)
-
-
-@stage("web_gui", "Build and deploy Wikipedia web GUI")
-def stage_web_gui(user: str) -> None:
-    # Install Node.js and npm
-    run("dnf install -y nodejs npm")
-
-    frontend_dir = DATA_DIR / "wikipedia" / "frontend"
-    frontend_dir.mkdir(parents=True, exist_ok=True)
-
-    # Copy webapp source files from the repo
-    src_webapp = REPO_DIR / "webapp"
-    if not src_webapp.exists():
-        log.error("  Webapp source not found at %s", src_webapp)
-        sys.exit(1)
-
-    for f in src_webapp.iterdir():
-        if f.is_file():
-            shutil.copy2(f, frontend_dir)
-
-    # Install dependencies and build
-    run(f"cd {frontend_dir} && npm install")
-    run(f"cd {frontend_dir} && npm run build")
-
-    # Set ownership to wiki user
-    run(f"chown -R wiki:wiki {frontend_dir}")
-
-    # SELinux: label node_modules/.bin executables so the wiki user's
-    # systemd service can execute them from /mnt/data
-    node_bin = frontend_dir / "node_modules" / ".bin"
-    if node_bin.exists():
-        run(f"chcon -R -t bin_t {node_bin}")
-
-    # Deploy systemd service
-    write_file(
-        "/etc/systemd/system/wiki-gui.service",
-        textwrap.dedent(f"""\
-            [Unit]
-            Description=Wikipedia Web GUI
-            After=network.target mcp.service
-
-            [Service]
-            Type=simple
-            User=wiki
-            Group=wiki
-            WorkingDirectory={frontend_dir}
-            ExecStart=/usr/bin/npm run preview
-            Restart=on-failure
-            Environment="NODE_ENV=production"
-
-            [Install]
-            WantedBy=multi-user.target
-        """),
-    )
-
-    run("systemctl daemon-reload")
-    run("systemctl enable --now wiki-gui.service", check=False)
-
-
 @stage("firewall", "Configure firewalld rules for all service ports")
 def stage_firewall(user: str) -> None:
     run("dnf install -y firewalld")
@@ -1512,8 +1441,6 @@ def stage_firewall(user: str) -> None:
     ports = [
         ("1234/tcp", "port"),   # llama LLM
         ("1235/tcp", "port"),   # llama embedding
-        ("7000/tcp", "port"),   # MCP server
-        ("8080/tcp", "port"),   # Web GUI
         ("9200/tcp", "port"),   # OpenSearch
     ]
 
@@ -1645,219 +1572,60 @@ def stage_llm_swap_helper(user: str) -> None:
     )
 
 
-@stage("training_tokenizers", "Download tokenizer files for CPT corpus creation")
-def stage_training_tokenizers(user: str) -> None:
-    # Download tokenizer files used by create_training_corpus.py into the
-    # corpus tokenizers directory.  These are small (~few MB) and separate
-    # from the full model weights.
-    CORPUS_DIR = DATA_DIR / "training_corpus" / "tokenizers"
-
-    PRESETS = [
-        ("TinyLlama-1.1B",
-         "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
-         ["tokenizer.json", "tokenizer.model", "tokenizer_config.json",
-          "special_tokens_map.json"]),
-        ("SmolLM2-360M",
-         "HuggingFaceTB/SmolLM2-360M",
-         ["tokenizer.json", "tokenizer_config.json",
-          "special_tokens_map.json"]),
-    ]
-
-    for preset, repo, files in PRESETS:
-        tok_dir = CORPUS_DIR / preset
-        # Check for the actual tokenizer file, not just any directory content
-        # (a partial download may leave .cache/ metadata without the real files)
-        if (tok_dir / "tokenizer.json").exists():
-            log.info("  Tokenizer %s already present", preset)
-            continue
-        log.info("  Downloading tokenizer for %s...", preset)
-        tok_dir.mkdir(parents=True, exist_ok=True)
-        run(f"chown -R {user}:{user} {tok_dir}")
-        for fname in files:
-            run(
-                f'su - {user} -c "python3 -c \\"'
-                f"from huggingface_hub import hf_hub_download; "
-                f"hf_hub_download("
-                f"'{repo}', '{fname}', local_dir='{tok_dir}')"
-                f'\\""',
-                check=False,  # tokenizer.model may not exist for all presets
-            )
-
-    if CORPUS_DIR.exists():
-        run(f"chown -R {user}:{user} {CORPUS_DIR.parent}")
-
-
-@stage("training_models", "Download base models for CPT training")
-def stage_training_models(user: str) -> None:
-    # Base models for continued pre-training (CPT).  These are the full
-    # HuggingFace checkpoints (safetensors) — not GGUF quants.
-    TRAINING_MODELS_DIR = DATA_DIR / "models"
-
-    # Helper: snapshot_download via the Python API (avoids hf CLI
-    # PATH dependency).
-    def hf_snapshot(repo: str, local_dir: pathlib.Path,
-                    allow: str | None = None) -> None:
-        pat = f", allow_patterns='{allow}'" if allow else ""
-        run(
-            f'su - {user} -c "python3 -c \\"'
-            f"from huggingface_hub import snapshot_download; "
-            f"snapshot_download("
-            f"'{repo}', local_dir='{local_dir}'{pat})"
-            f'\\""'
-        )
-
-    # ── SmolLM2-360M (dev model) ──────────────────────────────────────
-    smol_dir = TRAINING_MODELS_DIR / "SmolLM2-360M"
-    smol_marker = smol_dir / "config.json"
-    if not smol_marker.exists():
-        log.info("  Downloading SmolLM2-360M (~720 MB)...")
-        smol_dir.mkdir(parents=True, exist_ok=True)
-        run(f"chown -R {user}:{user} {smol_dir}")
-        hf_snapshot("HuggingFaceTB/SmolLM2-360M", smol_dir)
-    else:
-        log.info("  SmolLM2-360M already present")
-
-    # ── TinyLlama-1.1B (production model) ─────────────────────────────
-    tiny_dir = TRAINING_MODELS_DIR / "TinyLlama-1.1B"
-    tiny_marker = tiny_dir / "config.json"
-    if not tiny_marker.exists():
-        log.info("  Downloading TinyLlama-1.1B (~2.2 GB)...")
-        tiny_dir.mkdir(parents=True, exist_ok=True)
-        run(f"chown -R {user}:{user} {tiny_dir}")
-        hf_snapshot(
-            "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T", tiny_dir
-        )
-    else:
-        log.info("  TinyLlama-1.1B already present")
-
-    # Ownership
-    run(f"chown -R {user}:{user} {TRAINING_MODELS_DIR}")
-
-
-@stage("training_toolbox", "Pull and create the gfx1151 fine-tuning container")
-def stage_training_toolbox(user: str) -> None:
-    """Create a dedicated fine-tuning container with gfx1151-compiled PyTorch.
-
-    This container (kyuz0/amd-strix-halo-llm-finetuning) ships with:
-      - Python 3.13 + ROCm TheRock nightly for gfx1151
-      - PyTorch compiled from AMD's gfx1151 nightly index
-      - bitsandbytes, flash-attention, RCCL for gfx1151
-      - Internal venv at /opt/venv
-
-    It coexists with the llama-rocm-7.2 container (used for llama.cpp
-    inference).  Training scripts run inside this container instead.
-    """
-    # Check if container already exists
-    exists = run_quiet(
-        f'su - {user} -c "podman container exists {TRAINING_TOOLBOX_NAME}"',
-        check=False,
-    )
-    if exists.returncode == 0:
-        log.info("  Container '%s' already exists", TRAINING_TOOLBOX_NAME)
-        return
-
-    # Ensure rootless podman requirements (subuid/subgid) — may already be
-    # configured by the earlier toolbox_setup stage.
-    for db in ["/etc/subuid", "/etc/subgid"]:
-        content = pathlib.Path(db).read_text() if pathlib.Path(db).exists() else ""
-        if user not in content:
-            log.info("  Adding %s to %s for rootless podman", user, db)
-            run(f'usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {user}')
-            break
-
-    # Pull the image (large — includes full ROCm + PyTorch + libs)
-    log.info("  Pulling %s as %s (this is ~15 GB, may take a while)...",
-             TRAINING_TOOLBOX_IMAGE, user)
-    run(f'su - {user} -c "podman pull {TRAINING_TOOLBOX_IMAGE}"')
-
-    # Ensure XDG_RUNTIME_DIR exists for rootless podman
-    uid = run_quiet(f"id -u {user}").stdout.strip()
-    runtime_dir = f"/run/user/{uid}"
-    pathlib.Path(runtime_dir).mkdir(parents=True, exist_ok=True)
-    run(f"chown {user}:{user} {runtime_dir}")
-    run(f"chmod 0700 {runtime_dir}")
-
-    log.info("  Creating container '%s' via podman...", TRAINING_TOOLBOX_NAME)
-    result = run(
-        f'su - {user} -c "'
-        f"podman create"
-        f" --name {TRAINING_TOOLBOX_NAME}"
-        f" --hostname finetuning"
-        f" --privileged"
-        f" --security-opt label=disable"
-        f" --device /dev/dri"
-        f" --device /dev/kfd"
-        f" --group-add video"
-        f" --group-add render"
-        f" --userns=keep-id"
-        f" --pid=host"
-        f" --network=host"
-        f" --volume /mnt/data:/mnt/data:rslave"
-        f" --volume {runtime_dir}:{runtime_dir}:rslave"
-        f" {TRAINING_TOOLBOX_IMAGE}"
-        f" sleep infinity"
-        f'"',
-        check=False,
-        capture=True,
-    )
-    if result.returncode != 0:
-        log.error("  podman create stdout:\n%s", result.stdout.strip() if result.stdout else "(empty)")
-        log.error("  podman create stderr:\n%s", result.stderr.strip() if result.stderr else "(empty)")
-        raise RuntimeError(
-            f"podman create failed (exit {result.returncode}). "
-            f"See output above for details."
-        )
-    log.info("  Fine-tuning container '%s' created successfully", TRAINING_TOOLBOX_NAME)
-    log.info("")
-    log.info("  Interactive usage:")
-    log.info("    podman start %s", TRAINING_TOOLBOX_NAME)
-    log.info("    podman exec -it %s bash", TRAINING_TOOLBOX_NAME)
-    log.info("    # Inside container (bash-5.3$ prompt):")
-    log.info("    source /opt/venv/bin/activate")
-    log.info("    cd /mnt/data/DeepRedAI")
-    log.info("    python3 scripts/train_deepred_model.py --profile dev")
-    log.info("")
-    log.info("  One-liner (no interactive shell):")
-    log.info("    podman exec %s /opt/venv/bin/python3 -c \"import torch; x = torch.tensor([1.0]).cuda(); print('GPU OK:', x)\"",
-             TRAINING_TOOLBOX_NAME)
+def _llama_cpp_supports_gemma4(llama_cpp_dir: pathlib.Path) -> bool:
+    """True if the checkout's HF converter knows the Gemma 4 architecture."""
+    sources = [llama_cpp_dir / "convert_hf_to_gguf.py",
+               *(llama_cpp_dir / "conversion").glob("*.py")]
+    return any("Gemma4" in f.read_text(errors="ignore")
+               for f in sources if f.is_file())
 
 
 @stage("training_gguf_tools", "Install llama.cpp GGUF conversion tools for model export")
 def stage_training_gguf_tools(user: str) -> None:
     """Clone llama.cpp, build quantizer, and install Python deps for GGUF export.
 
-    The training script (train_deepred_model.py) calls
-    llama.cpp/convert_hf_to_gguf.py at epoch boundaries to export GGUF
-    models for testing in LM Studio.  This stage:
-            1. Clones llama.cpp (shallow) to /mnt/data/llama.cpp
-            2. Builds llama-quantize for q4_k_m/q5_k_m style exports
-            3. Installs its Python requirements into the fine-tuning container's
-         /opt/venv so the conversion script runs inside the container.
+    scripts/export_gguf.py runs llama.cpp/convert_hf_to_gguf.py on the host
+    (with the host venv) to turn training snapshots into GGUF files. This
+    stage:
+         1. Clones llama.cpp (shallow) to /mnt/data/llama.cpp, or updates an
+            existing checkout that predates Gemma 4 support
+         2. Builds llama-quantize for q4_k_m/q5_k_m style exports
+         3. Installs the converter's non-torch Python requirements into the
+            host venv
     """
     llama_cpp_dir = DATA_DIR / "llama.cpp"
     convert_script = llama_cpp_dir / "convert_hf_to_gguf.py"
+    updated = False
 
-    # ── Step 1: Clone llama.cpp (on host, visible inside container via /mnt/data bind) ──
+    # ── Step 1: Clone llama.cpp (on host) — must know the Gemma 4 architecture ──
     if convert_script.exists():
         log.info("  llama.cpp already present at %s", llama_cpp_dir)
+        if not _llama_cpp_supports_gemma4(llama_cpp_dir):
+            log.info("  Checkout predates Gemma 4 support — updating...")
+            run(f'su - {user} -c "git -C {llama_cpp_dir} pull --ff-only"',
+                check=False)
+            updated = True
     else:
         log.info("  Cloning llama.cpp to %s (shallow clone)...", llama_cpp_dir)
         run(
             f'su - {user} -c "git clone --depth 1'
-            f" https://github.com/ggerganov/llama.cpp"
+            f" https://github.com/ggml-org/llama.cpp"
             f' {llama_cpp_dir}"'
         )
         if not convert_script.exists():
             raise RuntimeError(
                 f"Clone succeeded but convert_hf_to_gguf.py not found at {convert_script}"
             )
+    if not _llama_cpp_supports_gemma4(llama_cpp_dir):
+        log.warning("  %s has no Gemma 4 converter — update it manually "
+                    "before exporting the DeepRed model", llama_cpp_dir)
 
     # ── Step 2: Build llama-quantize for post-conversion GGUF quants ──
     # convert_hf_to_gguf.py only supports f32/f16/bf16/q8_0 directly. Lower
     # bit types like q4_k_m require converting to f16 first, then running the
     # C++ quantizer.
     quantizer = llama_cpp_dir / "build" / "bin" / "llama-quantize"
-    if quantizer.exists():
+    if quantizer.exists() and not updated:
         log.info("  llama.cpp quantizer already present at %s", quantizer)
     else:
         log.info("  Building llama.cpp quantizer for q4/q5 GGUF export...")
@@ -1885,32 +1653,21 @@ def stage_training_gguf_tools(user: str) -> None:
         else:
             log.info("  llama.cpp quantizer built at %s", quantizer)
 
-    # ── Step 3: Install Python requirements inside the fine-tuning container ──
+    # ── Step 3: Install the converter's Python requirements into the host venv ──
     # IMPORTANT: We must NOT use llama.cpp's top-level requirements.txt or its
-    # convert_hf_to_gguf requirements directly — they pull torch from the PyPI
-    # CPU index (--extra-index-url .../whl/cpu) which overwrites the TheRock
-    # HIP-compiled PyTorch that the container needs for GPU training.
-    # Instead, install only the non-torch packages that convert_hf_to_gguf.py
-    # actually needs.  The container already has torch (HIP build) and
-    # transformers from the training_toolbox stage.
+    # convert_hf_to_gguf requirements directly — they pin torch/transformers/
+    # numpy and pull torch from the PyPI CPU index, which would replace the
+    # versions the python_venv stage installed. Install only the non-torch
+    # packages that convert_hf_to_gguf.py needs beyond the venv's own.
     GGUF_DEPS = [
-        "numpy~=1.26.4",
         "sentencepiece>=0.1.98,<0.3.0",
         "gguf>=0.1.0",
-        "protobuf>=4.21.0,<5.0.0",
     ]
 
-    # Ensure the container is running
-    run(f'su - {user} -c "podman start {TRAINING_TOOLBOX_NAME}"',
-        check=False)
-
-    log.info("  Installing GGUF conversion dependencies in %s container "
-             "(skipping torch to preserve HIP build)...", TRAINING_TOOLBOX_NAME)
+    log.info("  Installing GGUF conversion dependencies in %s...", VENV_DIR)
     deps_str = " ".join(f"'{d}'" for d in GGUF_DEPS)
     result = run(
-        f'su - {user} -c "podman exec {TRAINING_TOOLBOX_NAME}'
-        f" /opt/venv/bin/pip install -q"
-        f' {deps_str}"',
+        f'su - {user} -c "{VENV_DIR}/bin/pip install -q {deps_str}"',
         check=False,
         capture=True,
     )
@@ -1920,9 +1677,8 @@ def stage_training_gguf_tools(user: str) -> None:
         if result.stderr:
             log.warning("  stderr: %s", result.stderr.strip()[:500])
     else:
-        log.info("  GGUF dependencies installed in container")
+        log.info("  GGUF dependencies installed in host venv")
 
-    # Verify the conversion script is importable
     log.info("  llama.cpp GGUF tools ready at %s", llama_cpp_dir)
 
 
@@ -1953,20 +1709,14 @@ def stage_verify(user: str) -> None:
         # Use -s /bin/sh to avoid login-shell sourcing ~/.bashrc (which prints
         # deepred-env.sh banner text that contaminates the check output).
         ("Toolbox container", f'su - {user} -s /bin/sh -c "podman container exists {ROCM_TOOLBOX_NAME}" && echo "{ROCM_TOOLBOX_NAME}" || echo MISSING'),
-        ("Fine-tuning container", f'su - {user} -s /bin/sh -c "podman container exists {TRAINING_TOOLBOX_NAME}" && echo "{TRAINING_TOOLBOX_NAME}" || echo MISSING'),
+        ("Inference container", f'su - {user} -s /bin/sh -c "podman container exists {ROCM_TOOLBOX_NAME_P4}" && echo "{ROCM_TOOLBOX_NAME_P4}" || echo MISSING'),
+        ("Fine-tuning container", f'su - {user} -s /bin/sh -c "podman container exists {TRAINING_TOOLBOX_NAME_P4}" && echo "{TRAINING_TOOLBOX_NAME_P4}" || echo MISSING'),
         ("PostgreSQL", "pg_isready"),
         ("OpenSearch", "curl -sf http://localhost:9200 -o /dev/null && echo OK || echo DOWN"),
         ("LLM server", "curl -sf http://localhost:1234/v1/models -o /dev/null && echo OK || echo DOWN"),
         ("Embedding server", "curl -sf http://localhost:1235/v1/models -o /dev/null && echo OK || echo DOWN"),
-        ("MCP server", "curl -sf http://localhost:7000/health -o /dev/null && echo OK || echo DOWN"),
-        ("Web GUI", "curl -sf http://localhost:8080 -o /dev/null && echo OK || echo DOWN"),
         ("llm-swap helper", 'test -x /usr/local/bin/llm-swap && echo "installed" || echo "MISSING"'),
         ("VSCode", f'su - {user} -s /bin/sh -c "code --version 2>/dev/null | head -1" || echo "not found"'),
-        # Training data files (from training_tokenizers / training_models stages)
-        ("Tokenizer TinyLlama", f'test -f {DATA_DIR}/training_corpus/tokenizers/TinyLlama-1.1B/tokenizer.json && echo "present" || echo "MISSING"'),
-        ("Tokenizer SmolLM2", f'test -f {DATA_DIR}/training_corpus/tokenizers/SmolLM2-360M/tokenizer.json && echo "present" || echo "MISSING"'),
-        ("Model SmolLM2-360M", f'test -f {DATA_DIR}/models/SmolLM2-360M/config.json && echo "present" || echo "MISSING"'),
-        ("Model TinyLlama-1.1B", f'test -f {DATA_DIR}/models/TinyLlama-1.1B/config.json && echo "present" || echo "MISSING"'),
         ("llama.cpp GGUF tools", f'test -f {DATA_DIR}/llama.cpp/convert_hf_to_gguf.py && echo "present" || echo "MISSING"'),
     ]
 
@@ -2034,9 +1784,7 @@ def stage_verify(user: str) -> None:
     # Content folders with du (only if they exist)
     content_dirs = [
         ("Models", MODELS_DIR),
-        ("Training corpus", DATA_DIR / "training_corpus"),
         ("Wikipedia", DATA_DIR / "wikipedia"),
-        ("Gutenberg", DATA_DIR / "gutenberg"),
         ("Chess", DATA_DIR / "chess"),
         ("PostgreSQL", DATA_DIR / "postgresql"),
         ("OpenSearch", DATA_DIR / "opensearch"),
@@ -2076,8 +1824,6 @@ def stage_reverify(user: str) -> None:
     extra_checks = {
         "PostgreSQL":   "pg_isready",
         "OpenSearch":   "curl -sf http://localhost:9200 -o /dev/null && echo OK || echo DOWN",
-        "MCP server":   "curl -sf http://localhost:7000/health -o /dev/null && echo OK || echo DOWN",
-        "Web GUI":      "curl -sf http://localhost:8080 -o /dev/null && echo OK || echo DOWN",
     }
 
     max_wait = 90  # seconds
@@ -2353,7 +2099,7 @@ def main() -> None:
     log.info("")
     log.info("Next steps:")
     log.info("  1. Enter the inference toolbox:  podman start %s && podman exec -it %s bash", ROCM_TOOLBOX_NAME, ROCM_TOOLBOX_NAME)
-    log.info("  2. Enter the training toolbox:   podman start %s && podman exec -it %s bash", TRAINING_TOOLBOX_NAME, TRAINING_TOOLBOX_NAME)
+    log.info("  2. Enter the training toolbox:   podman start %s && podman exec -it %s bash", TRAINING_TOOLBOX_NAME_P4, TRAINING_TOOLBOX_NAME_P4)
     log.info("  3. See documentation:  %s/documentation/", REPO_DIR)
 
 

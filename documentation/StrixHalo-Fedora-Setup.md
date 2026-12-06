@@ -6,7 +6,7 @@ This guide covers the manual steps for a fresh Fedora installation on an AMD Str
 
 **Two-phase approach:**
 1. **Manual** (this document): Fedora install, disk setup, clone the repo, bootstrap Python
-2. **Automated** (`scripts/setup_strixhalo.py`): Everything else — GTT memory, toolboxes, llama.cpp servers, Python venv, PostgreSQL, OpenSearch, MCP server, firewall, VSCode
+2. **Automated** (`scripts/setup_strixhalo.py`): Everything else — GTT memory, inference and training containers, models, llama.cpp servers, Python venv, PostgreSQL, OpenSearch, firewall, GGUF export tools, VSCode
 
 ---
 
@@ -39,15 +39,6 @@ This guide covers the manual steps for a fresh Fedora installation on an AMD Str
 | **AMD GPU support** | Requires manual ROCm repo setup | Strong out-of-box AMD support |
 | **Toolbox/Podman** | Available but not default | First-class citizen (pre-installed) |
 | **ROCm** | Manual repo + pinning | Available via native Fedora packages or AMD repos |
-
-### Why llama.cpp Server Instead of LM Studio
-
-| Issue | LM Studio | llama.cpp server |
-|-------|-----------|-----------------|
-| **Server management** | Requires Xvfb + VNC + AppImage | Native CLI daemon, simple systemd unit |
-| **Updates** | Manual AppImage download | `git pull && cmake --build` |
-| **Resource usage** | Electron app + GUI in memory | Minimal — just the inference engine |
-| **OpenAI compatibility** | ✅ `/v1/chat/completions` | ✅ Same endpoints, same API |
 
 ---
 
@@ -303,7 +294,7 @@ Enter BIOS and look for:
 - **UMA Frame Buffer Size** → Set to **minimum** (e.g., 1 GB on MS-S1 MAX)
 - **VRAM Size** or **iGPU Memory** → Leave at minimum / default
 
-> **Why minimum?** The UMA Frame Buffer (GART) is a **fixed** memory reservation that is never available to the OS. On Linux, GPU memory is allocated dynamically via GTT (Graphics Translation Table) using kernel parameters — the setup script configures `amdgpu.gttsize` and `ttm.pages_limit` to allow the iGPU to access up to **96 GB** on demand while keeping the remaining ~32 GB hard-reserved for the OS, Python, and the tokenized HF dataset during SFT runs. (Earlier revisions allowed up to ~124 GB; this was reduced after the kernel OOM killer started reaping `train_deepred_gemma.py` during real-corpus runs — see [DeepRedGemma-Setup.md](DeepRedGemma-Setup.md) → Troubleshooting → "Run is killed early".) Setting UMA to maximum (e.g., 96 GB) in BIOS would wastefully lock that memory away from the system. AMD's own [Strix Halo system optimization guide](https://rocm.docs.amd.com/en/latest/how-to/system-optimization/strixhalo.html) recommends keeping VRAM reservation small (e.g., 0.5 GB) and increasing the shared TTM/GTT limit instead. The [Strix Halo Toolboxes project](https://strix-halo-toolboxes.com/#config) tests with only 512 MB BIOS allocation and the [strixhalo.wiki](https://strixhalo.wiki/AI/AI_Capabilities_Overview) explicitly recommends: *"set GART to the minimum (eg, 512MB) and then allocating automatically via GTT."*
+> **Why minimum?** The UMA Frame Buffer (GART) is a **fixed** memory reservation that is never available to the OS. On Linux, GPU memory is allocated dynamically via GTT (Graphics Translation Table) using kernel parameters — the setup script configures `amdgpu.gttsize` and `ttm.pages_limit` to allow the iGPU to access up to **96 GB** on demand while keeping the remaining ~32 GB hard-reserved for the OS, Python, and the tokenized HF dataset during SFT runs. Full-weight training of the 12B model needs the larger **124 GiB** ceiling of the opt-in [Phase 4 host profile](#phase-4-host-profile-full-weight-12b-training). Setting UMA to maximum (e.g., 96 GB) in BIOS would wastefully lock that memory away from the system. AMD's own [Strix Halo system optimization guide](https://rocm.docs.amd.com/en/latest/how-to/system-optimization/strixhalo.html) recommends keeping VRAM reservation small (e.g., 0.5 GB) and increasing the shared TTM/GTT limit instead. The [Strix Halo Toolboxes project](https://strix-halo-toolboxes.com/#config) tests with only 512 MB BIOS allocation and the [strixhalo.wiki](https://strixhalo.wiki/AI/AI_Capabilities_Overview) explicitly recommends: *"set GART to the minimum (eg, 512MB) and then allocating automatically via GTT."*
 
 ### Step 5: Data Disk Setup
 
@@ -454,7 +445,7 @@ These path variables are printed on load:
 | `DEEPRED_ROOT` | `/mnt/data` | Data-disk mount point. **All other paths derive from this.** |
 | `DEEPRED_REPO` | `$DEEPRED_ROOT/DeepRedAI` | Location of this git clone |
 | `WIKI_DATA` | `$DEEPRED_ROOT/wikipedia` | Wikipedia pipeline data |
-| `GUTENBERG_DATA` | `$DEEPRED_ROOT/gutenberg` | Project Gutenberg data |
+| `CHESS_DATA` | `$DEEPRED_ROOT/chess` | Chess corpus data |
 | `DEEPRED_MODELS` | `$DEEPRED_ROOT/models` | LLM and embedding model files |
 | `DEEPRED_VENV` | `$DEEPRED_ROOT/venv` | Python virtual environment |
 
@@ -495,24 +486,28 @@ The script runs through these stages in order:
 | 1 | `system_packages` | No | Install build tools, development packages |
 | 2 | `disable_sleep` | No | Mask sleep/suspend/hibernate targets for always-on operation |
 | 3 | `gtt_memory` | **Yes** | Configure kernel parameters for GPU memory (96 GiB GTT cap), disable zram swap, regenerate GRUB (reconnect via SSH after reboot) |
-| 4 | `gpu_groups` | **Yes** | Add user to `render`/`video` groups (reconnect via SSH after reboot) |
-| 5 | `vscode` | No | Install VSCode + Python and Copilot extensions |
-| 6 | `toolbox_setup` | No | Install Podman/toolbox, create ROCm toolbox |
-| 7 | `model_directories` | No | Create `$DEEPRED_MODELS/{llm,embedding}`, download models |
-| 8 | `llama_server` | No | Deploy Podman Quadlet services for LLM + embedding servers |
-| 9 | `python_venv` | No | Create venv at `$DEEPRED_VENV`, install PyTorch ROCm + dependencies |
-| 10 | `postgresql` | No | Install, initialize, configure PostgreSQL + wiki database |
-| 11 | `wikipedia_schema` | No | Create Wikipedia database schema and extensions |
-| 12 | `opensearch` | No | Download, configure, deploy OpenSearch as systemd service |
-| 13 | `mcp_server` | No | Deploy MCP server systemd service |
-| 14 | `web_gui` | No | Build and deploy Wikipedia web GUI (port 8080) |
-| 15 | `firewall` | No | Configure firewalld rules for all service ports |
-| 16 | `llm_swap_helper` | No | Install `/usr/local/bin/llm-swap` helper script |
-| 17 | `training_tokenizers` | No | Download tokenizer files for CPT (TinyLlama-1.1B + SmolLM2-360M) |
-| 18 | `training_models` | No | Download base model checkpoints for CPT (~3 GB total) |
-| 19 | `training_toolbox` | No | Pull and create the gfx1151 fine-tuning container |
+| 4 | `phase4_host` | **Yes** | *Opt-in* — 124 GiB GTT, `amd_iommu=off`, console-only boot, `accelerator-performance` tuned profile (see [Phase 4 Host Profile](#phase-4-host-profile-full-weight-12b-training)) |
+| 5 | `phase4_verify` | No | *Opt-in* — verify the Phase 4 host profile is active after the reboot |
+| 6 | `gpu_groups` | **Yes** | Add user to `render`/`video` groups (reconnect via SSH after reboot) |
+| 7 | `vscode` | No | Install VSCode + Python and Copilot extensions |
+| 8 | `toolbox_setup` | No | Install Podman/toolbox, create the `llama-rocm-7.2` toolbox (used by the llama-server Quadlets) |
+| 9 | `phase4_toolbox` | No | Create the `llama-rocm-10.0` inference toolbox (corpus generation and evaluation) |
+| 10 | `phase4_training_toolbox` | No | Build `strix-halo-finetuning-gemma4` from `containers/Containerfile.gemma4` and create the training container |
+| 11 | `model_directories` | No | Create `$DEEPRED_MODELS/{llm,embedding}`, download the embedding model, LLMs (including the corpus generators `gpt-oss-120b-MXFP4.gguf` and `Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf`) and the `gemma-4-12b-it` base model |
+| 12 | `llama_server` | No | Deploy Podman Quadlet services for LLM + embedding servers |
+| 13 | `python_venv` | No | Create venv at `$DEEPRED_VENV`, install PyTorch ROCm + dependencies |
+| 14 | `postgresql` | No | Install, initialize, configure PostgreSQL + wiki database |
+| 15 | `wikipedia_schema` | No | Create Wikipedia database schema and extensions |
+| 16 | `opensearch` | No | Download, configure, deploy OpenSearch as systemd service |
+| 17 | `firewall` | No | Configure firewalld rules for all service ports |
+| 18 | `llm_swap_helper` | No | Install `/usr/local/bin/llm-swap` helper script |
+| 19 | `training_gguf_tools` | No | Clone (or update) a Gemma 4-capable llama.cpp at `$DEEPRED_ROOT/llama.cpp`, build `llama-quantize`, install converter deps into the host venv |
 | 20 | `verify` | **Yes** | Run health checks on all components (reboot to confirm boot persistence) |
 | 21 | `reverify` | No | Post-reboot health check — verify services survive a restart |
+
+*Opt-in* stages are skipped by the sequential run and must be invoked explicitly with `--stage`.
+
+> **Hugging Face token:** `google/gemma-4-12B-it` is Apache-2.0 and not gated, so `model_directories` needs no token. If you have one, put it in `~/hf_token.txt` — `deepred-env.sh` exports it as `HF_TOKEN` (run the script with `sudo -E` to pass it through).
 
 ### Script Usage
 
@@ -538,6 +533,30 @@ sudo -E python3 $DEEPRED_REPO/scripts/setup_strixhalo.py --user myuser
 
 Stage progress is tracked in `$DEEPRED_REPO/.setup_state.json`. After a reboot stage, SSH back in (`ssh your-user@strixhalo`), source the env (`source $DEEPRED_ROOT/DeepRedAI/deepred-env.sh`), and re-run the same command — the script reads the state file and resumes automatically.
 
+### Phase 4 Host Profile (Full-Weight 12B Training)
+
+The final model is a full-weight fine-tune of `gemma-4-12b-it`, which needs more GPU memory than the default 96 GiB GTT cap. The opt-in `phase4_host` stage reconfigures the host for it:
+
+| Setting | Value |
+|---------|-------|
+| IOMMU | `amd_iommu=off` (replaces `iommu=pt`) |
+| GTT ceiling | `amdgpu.gttsize=126976` (124 GiB) |
+| TTM page limit | `ttm.pages_limit=32505856` |
+| Boot target | `multi-user.target` (no graphical session) |
+| tuned profile | `accelerator-performance` |
+| zram swap | disabled and masked |
+
+> **⚠️ Trade-offs:** `amd_iommu=off` disables the NPU and removes DMA-attack isolation, and a 124 GiB GTT ceiling over-commits the 128 GB of RAM — the desktop must stay off and nothing else large may be resident. Use this profile only on a dedicated training box.
+
+```bash
+# Stage the profile (asks for confirmation; add --yes to skip), then reboot
+sudo -E python3 $DEEPRED_REPO/scripts/setup_strixhalo.py --stage phase4_host
+sudo reboot
+
+# After the reboot, confirm the kernel arguments, ttm pages_limit, boot target and tuned profile
+sudo -E python3 $DEEPRED_REPO/scripts/setup_strixhalo.py --stage phase4_verify
+```
+
 ---
 
 ## Post-Setup
@@ -560,25 +579,23 @@ The setup script installs VSCode and the Copilot extensions, but you still need 
 | `llama-server-embed` | 1235 | 0.0.0.0 | Embedding generation — Podman Quadlet |
 | `opensearch.service` | 9200 | 0.0.0.0 | Full-text and semantic search |
 | `postgresql.service` | 5432 | localhost | Wikipedia metadata storage |
-| `mcp.service` | 7000 | 0.0.0.0 | Wikipedia MCP server (REST API) |
-| `wiki-gui.service` | 8080 | 0.0.0.0 | Wikipedia web GUI (React frontend) |
 
-> **Network exposure:** Ports 1234, 1235, 7000, 8080, and 9200 are opened in firewalld (LAN-accessible). PostgreSQL is localhost-only. To restrict other services, adjust firewalld rules or service bind addresses.
+> **Network exposure:** Ports 1234, 1235, and 9200 are opened in firewalld (LAN-accessible). PostgreSQL is localhost-only. To restrict other services, adjust firewalld rules or service bind addresses.
 
 ```
-┌──────────────┐     ┌──────────────────┐     ┌──────────────────────────┐
-│  Web GUI     │────▶│  mcp_server.py   │────▶│  llama-server-embed      │
-│  (:8080)     │:7000│  (FastAPI :7000)  │:1235│  (port 1235)             │
-└──────────────┘     └────────┬─────────┘     └──────────────────────────┘
-                              │
-                     ┌────────────────┐
-                     │  OpenSearch +  │
-                     │  PostgreSQL    │
-                     └────────────────┘
+┌────────────────────────────────────┐     ┌──────────────────────────┐
+│ process_and_index.py  [host venv]  │────▶│  llama-server-embed      │
+│                                    │:1235│  (port 1235)             │
+└────────┬───────────────────────────┘     └──────────────────────────┘
+         │
+┌────────▼───────┐
+│  OpenSearch +  │
+│  PostgreSQL    │
+└────────────────┘
 
 ┌────────────────────────────────────┐     ┌──────────────────────────┐
-│ generate_theme/temporal_datasets   │────▶│  llama-server-llm        │
-│ .py  [inside toolbox]             │:1234│  (port 1234)             │
+│ llm_temporal_analysis_augmentation │────▶│  llama-server-llm        │
+│ augment_chess_games  [host venv]   │:1234│  (port 1234)             │
 └────────────────────────────────────┘     └──────────────────────────┘
 ```
 
@@ -586,7 +603,8 @@ The setup script installs VSCode and the Copilot extensions, but you still need 
 
 ```bash
 # Swap to a different model
-llm-swap $DEEPRED_MODELS/llm/deepred-1b-q4_k_m.gguf "deepred/deepred" 4096
+llm-swap $DEEPRED_MODELS/llm/Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf \
+    "qwen3-30b-a3b-instruct-2507" 8192
 
 # Swap to 7B with 8 parallel slots (lightweight — leaves plenty of headroom)
 llm-swap $DEEPRED_MODELS/llm/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf \
@@ -616,9 +634,8 @@ Your shell prompt will change to show `(venv)` at the beginning — this confirm
 python $DEEPRED_REPO/scripts/process_and_index.py
 python $DEEPRED_REPO/scripts/extract_wikipedia.py /path/to/dump.xml.bz2
 
-# Training scripts
-python $DEEPRED_REPO/scripts/finetune_temporal.py --config my_config.yaml
-python $DEEPRED_REPO/scripts/finetune_theme.py --config my_config.yaml
+# Chess pipeline
+python $DEEPRED_REPO/scripts/retrieve_chess_content.py --status
 ```
 
 **Deactivate the venv** when done:
@@ -631,25 +648,26 @@ deactivate
 > ```bash
 > $DEEPRED_VENV/bin/python $DEEPRED_REPO/scripts/process_and_index.py
 > ```
-> The systemd services (e.g., `mcp.service`) already use this approach.
 
 ### Working Inside the Toolbox
 
-The system uses **two containers** for different purposes:
+The system uses **three containers** for different purposes:
 
 | Container | Image | Purpose | Internal Python |
 |-----------|-------|---------|----------------|
 | `llama-rocm-7.2` | `kyuz0/amd-strix-halo-toolboxes:rocm-7.2` | llama.cpp inference, interactive AI work | 3.14 |
-| `strix-halo-finetuning` | `kyuz0/amd-strix-halo-llm-finetuning:latest` | GPU training (gfx1151-compiled PyTorch) | 3.13 |
+| `llama-rocm-10.0` | `kyuz0/amd-strix-halo-toolboxes:rocm-10.0` | llama.cpp for DeepRed corpus generation and evaluation | — |
+| `strix-halo-finetuning-gemma4` | `localhost/strix-halo-finetuning-gemma4:latest` (built from `containers/Containerfile.gemma4` on top of `kyuz0/amd-strix-halo-llm-finetuning:latest`) | Gemma 4 GPU training (gfx1151-compiled PyTorch, transformers 5.x) | 3.13 |
 
-The inference container also powers the Quadlet services (`llama-server-llm` on port 1234 and `llama-server-embed` on port 1235).
+The `rocm-7.2` image also powers the Quadlet services (`llama-server-llm` on port 1234 and `llama-server-embed` on port 1235).
 
 #### Verify container status
 
 ```bash
-# Check both containers exist
-podman container exists llama-rocm-7.2 && echo "inference: OK" || echo "inference: MISSING"
-podman container exists strix-halo-finetuning && echo "training: OK" || echo "training: MISSING"
+# Check all containers exist
+podman container exists llama-rocm-7.2 && echo "inference (7.2): OK" || echo "inference (7.2): MISSING"
+podman container exists llama-rocm-10.0 && echo "inference (10.0): OK" || echo "inference (10.0): MISSING"
+podman container exists strix-halo-finetuning-gemma4 && echo "training: OK" || echo "training: MISSING"
 
 # Check if containers are running
 podman ps --format '{{.Names}} {{.Status}}' --filter name=llama-rocm --filter name=strix-halo
@@ -670,25 +688,26 @@ source /mnt/data/DeepRedAI/deepred-env.sh
 #### Enter the fine-tuning container (for GPU training)
 
 ```bash
-podman start strix-halo-finetuning
-podman exec -it strix-halo-finetuning bash
+podman start strix-halo-finetuning-gemma4
+podman exec -it strix-halo-finetuning-gemma4 bash
 # Inside container (bash-5.3$ prompt):
 source /opt/venv/bin/activate
 cd /mnt/data/DeepRedAI
-python3 scripts/train_deepred_model.py --profile dev
 ```
 
 Or run a single command without entering an interactive shell:
 
 ```bash
 # GPU smoke test
-podman exec strix-halo-finetuning /opt/venv/bin/python3 -c \
+podman exec strix-halo-finetuning-gemma4 /opt/venv/bin/python3 -c \
   "import torch; x = torch.tensor([1.0]).cuda(); print('GPU OK:', x)"
 
-# Run training directly
-podman exec strix-halo-finetuning bash -c \
-  'source /opt/venv/bin/activate && cd /mnt/data/DeepRedAI && python3 scripts/train_deepred_model.py --profile dev'
+# Gemma 4 support check (transformers 5.x)
+podman exec strix-halo-finetuning-gemma4 /opt/venv/bin/python3 \
+  /mnt/data/DeepRedAI/scripts/probe_gemma4_support.py
 ```
+
+The training commands for the final model are in [DeepRed-Pipeline.md](DeepRed-Pipeline.md).
 
 > **Why two containers?** Standard PyTorch ROCm wheels (used by the inference container) do not include compiled GPU code for Strix Halo's `gfx1151` architecture. GPU detection works but `.cuda()` segfaults. The fine-tuning container uses PyTorch built from AMD's gfx1151 nightly index (`https://rocm.nightlies.amd.com/v2-staging/gfx1151/`) with native gfx1151 kernels, plus gfx1151-compiled bitsandbytes, flash-attention, and RCCL.
 
@@ -697,13 +716,14 @@ podman exec strix-halo-finetuning bash -c \
 | Script | Runs On | Container Needed |
 |--------|---------|------------------|
 | `process_and_index.py` | Host venv | None (calls embed server via HTTP :1235) |
-| `mcp_server.py` | Host venv (systemd) | None (calls embed server via HTTP :1235) |
 | `llm_temporal_analysis_augmentation.py` | Host venv | None (calls LLM server via HTTP :1234) |
-| `train_deepred_model.py` | `strix-halo-finetuning` | **Yes — must run inside** |
-| `create_training_corpus.py` | Host venv | None (CPU only, tokenization) |
+| `augment_chess_games.py` | Host venv | None (calls LLM server via HTTP :1234) |
 | `extract_wikipedia.py` | Host venv | None (file I/O only) |
-| `retrieve_gutenberg.py` | Host venv | None (HTTP downloads) |
 | `retrieve_chess_content.py` | Host venv | None (HTTP + python-chess) |
+| `export_gguf.py` | Host venv | None (runs `$DEEPRED_ROOT/llama.cpp/convert_hf_to_gguf.py`) |
+| `train_deepred_sft.py` | `strix-halo-finetuning-gemma4` | **Yes — must run inside** |
+
+For corpus generation and evaluation (`llama-rocm-10.0`), see [DeepRed-Pipeline.md](DeepRed-Pipeline.md).
 
 ### Quick Health Check
 
@@ -712,17 +732,17 @@ podman exec strix-halo-finetuning bash -c \
 sudo -E python3 $DEEPRED_REPO/scripts/setup_strixhalo.py --stage verify --force
 ```
 
-### Script Migration: `lms` CLI to llama-server
+---
 
-| LM Studio Pattern | llama.cpp Server Equivalent |
-|---|---|
-| `lms load <model> --gpu=max` | `llm-swap /path/to/model.gguf` |
-| `lms unload --all` | `sudo systemctl stop llama-server-llm` |
-| `lms ps` | `curl localhost:1234/v1/models` |
-| API on `localhost:1234` | Identical — no change |
-| Embeddings on `localhost:1234` | Changed to `localhost:1235` (separate server) |
+## Next Steps
 
-All `/v1/chat/completions`, `/v1/embeddings`, `/v1/models` calls work identically with llama.cpp server.
+With the host set up, build the data the final model is trained on, then run the pipeline:
+
+1. [Wikipedia-Setup.md](Wikipedia-Setup.md) — extract, store and index Wikipedia (PostgreSQL, OpenSearch, embeddings)
+2. [TemporalAugmentation-Setup.md](TemporalAugmentation-Setup.md) — fill `articles.earliest_date` / `latest_date` from YAGO, Wikidata and LLM analysis
+3. [Chess-Setup.md](Chess-Setup.md) — retrieve the chess game corpus
+4. [ChessAugmentation-Setup.md](ChessAugmentation-Setup.md) — turn the games into narrative prose
+5. [DeepRed-Pipeline.md](DeepRed-Pipeline.md) — corpus generation, training, GGUF export and evaluation of the final model
 
 ---
 
@@ -730,7 +750,9 @@ All `/v1/chat/completions`, `/v1/embeddings`, `/v1/models` calls work identicall
 
 ### Strix Halo Toolboxes & Configuration
 * [AMD Strix Halo Toolboxes](https://github.com/kyuz0/amd-strix-halo-toolboxes) — Pre-built containers with ROCm + llama.cpp for gfx1151
-* [Strix Halo Toolboxes on DockerHub](https://hub.docker.com/r/kyuz0/amd-strix-halo-toolboxes/tags) — Available image tags* [AMD Strix Halo LLM Fine-tuning Container](https://hub.docker.com/r/kyuz0/amd-strix-halo-llm-finetuning) — gfx1151-compiled PyTorch for training* [Strix Halo Benchmarks (Interactive)](https://kyuz0.github.io/amd-strix-halo-toolboxes/) — Performance data across ROCm versions
+* [Strix Halo Toolboxes on DockerHub](https://hub.docker.com/r/kyuz0/amd-strix-halo-toolboxes/tags) — Available image tags
+* [AMD Strix Halo LLM Fine-tuning Container](https://hub.docker.com/r/kyuz0/amd-strix-halo-llm-finetuning) — gfx1151-compiled PyTorch; base image of `containers/Containerfile.gemma4`
+* [Strix Halo Benchmarks (Interactive)](https://kyuz0.github.io/amd-strix-halo-toolboxes/) — Performance data across ROCm versions
 * [Strix Halo VRAM Estimator](https://github.com/kyuz0/amd-strix-halo-toolboxes/blob/main/docs/vram-estimator.md)
 
 ### Known Issues & Workarounds
