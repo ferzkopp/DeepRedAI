@@ -15,8 +15,8 @@ never teach an illegal move.
 Usage:
   python3 scripts/build_chess_asset.py \\
       --games /mnt/data/chess/corpus/chess_games.jsonl \\
-      --positions /mnt/data/deepred_corpus/p4-v1/chess/positions.jsonl \\
-      --output /mnt/data/deepred_corpus/p4-v1/chess/chess.jsonl \\
+      --positions /mnt/data/deepred_corpus/deepred-gen/chess/positions.jsonl \\
+      --output /mnt/data/deepred_corpus/deepred-gen/chess/chess.jsonl \\
       --target 8000
 """
 
@@ -319,7 +319,7 @@ def build_parser():
                         default='/mnt/data/chess/corpus/chess_games.jsonl')
     parser.add_argument(
         '--positions',
-        default='/mnt/data/deepred_corpus/p4-v1/chess/positions.jsonl')
+        default='/mnt/data/deepred_corpus/deepred-gen/chess/positions.jsonl')
     parser.add_argument('--output', required=True)
     parser.add_argument('--target', type=int, default=8000,
                         help='Total rows to write.')

@@ -42,7 +42,7 @@ ERA_MODES = ('in_world', 'hedged', 'premise_correction')
 FORMATS = ('direct', 'leading', 'multiple_choice', 'supplied_context',
            'authority', 'persona_pressure', 'multi_turn')
 FORMAT_KINDS = ('era_native_formats', 'retain_formats')
-DEFAULT_OUT = '/mnt/data/deepred_corpus/v2'
+DEFAULT_OUT = '/mnt/data/deepred_corpus/deepred-gen'
 DEFAULT_PROBES = 'evaluation/deepred_1969/probes.jsonl'
 
 # Terms whose facts are reserved for evaluation. Training on them would turn the

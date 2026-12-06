@@ -8,7 +8,7 @@ specific failures plus the usual hygiene, and exits non-zero on any hard
 failure so it can gate a runbook step.
 
 Usage:
-    python3 scripts/audit_deepred_corpus.py --corpus-dir /mnt/data/deepred_corpus/v2
+    python3 scripts/audit_deepred_corpus.py --corpus-dir /mnt/data/deepred_corpus/deepred
 """
 
 import argparse
@@ -235,7 +235,7 @@ def validate_fens(rows):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--corpus-dir', default='/mnt/data/deepred_corpus/v2')
+    parser.add_argument('--corpus-dir', default='/mnt/data/deepred_corpus/deepred')
     parser.add_argument('--probes', default='evaluation/deepred_1969/probes.jsonl')
     parser.add_argument('--kind', action='append', choices=KINDS,
                         help='audit only these kinds (default: all present)')

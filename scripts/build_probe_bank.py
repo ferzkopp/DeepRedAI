@@ -13,7 +13,7 @@ separately (P3.4).
 Usage:
   python3 scripts/build_probe_bank.py \\
       --output evaluation/deepred_p4/probes_ext.jsonl \\
-      --corpus /mnt/data/sft_corpus/deepred-p3v2/retain_train.jsonl
+      --corpus /mnt/data/sft_corpus/deepred/retain_train.jsonl
 """
 
 import argparse

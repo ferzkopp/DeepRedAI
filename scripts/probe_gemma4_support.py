@@ -9,7 +9,7 @@ model directory or mutates state.
 Usage:
   /opt/venv/bin/python3 scripts/probe_gemma4_support.py \\
       --model /mnt/data/models/gemma-4-12b-it \\
-      --output /mnt/data/evaluations/phase4/gemma4_support.json
+      --output /tmp/gemma4_support.json
 """
 
 import argparse

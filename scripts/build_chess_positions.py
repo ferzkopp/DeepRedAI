@@ -22,7 +22,7 @@ from collections import Counter
 from pathlib import Path
 
 SOURCE = '/mnt/data/chess/corpus/chess_games.jsonl'
-DEST = '/mnt/data/deepred_corpus/v2/chess/positions.jsonl'
+DEST = '/mnt/data/deepred_corpus/deepred-gen/chess/positions.jsonl'
 SAN = re.compile(
     r'(?:[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?|O-O-O|O-O)[+#]?')
 

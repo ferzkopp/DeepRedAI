@@ -192,8 +192,9 @@ class SystemPromptTests(unittest.TestCase):
                 BUILDER.load_system_variants(path, ['sp-missing'])
 
     def test_repository_variants_file_loads(self):
-        path = Path('/mnt/data/deepred_corpus/v3/system_prompts.jsonl')
-        variants = BUILDER.load_system_variants(path, ['sp-holdout-01'])
+        path = ROOT / 'corpus' / 'system_prompts.jsonl'
+        variants = BUILDER.load_system_variants(
+            path, ['sp-holdout-01', 'sp-holdout-02'])
         self.assertEqual(10, len(variants))
 
 
